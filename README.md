@@ -1,6 +1,6 @@
 # IIS2Bleed-Nemesiis-detection-kit
 
-[![validate](https://github.com/BLuef0x27/IIS2Bleed-Nemesiis-detection-kit/actions/workflows/validate.yml/badge.svg?branch=main)](https://github.com/BLuef0x27/IIS2Bleed-Nemesiis-detection-kit/actions/workflows/validate.yml)
+[![validate](https://github.com/Heretic312/IIS2Bleed-Nemesiis-Runbook-Kit/actions/workflows/validate.yml/badge.svg?branch=main)](https://github.com/Heretic312/IIS2Bleed-Nemesiis-Runbook-Kit/actions/workflows/validate.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 Detection, hunting and triage content for three December-2026 IIS/ASP.NET vulnerabilities:
@@ -155,7 +155,18 @@ curl -s -o /dev/null -w '%{http_code}\n' -A 'Mozilla/5.0' "https://app.example.c
 ## Validation
 
 CI (`.github/workflows/validate.yml`): yamllint + YAML/Sigma checks, the scanner unit tests
-plus a self-contained scan smoke test, and dashboard parsing. Run locally:
+plus a self-contained scan smoke test, dashboard parsing, PowerShell lint and WAF/IDS rule checks.
+Every pull request and push to `main` also runs the offline IIS2Bleed regression suite on
+Windows PowerShell 5.1 and PowerShell 7. The tests stub host dependencies and require no IIS installation.
+
+Run the exposure tests from the repository root on Windows with both shells:
+
+```powershell
+powershell -NoProfile -File tools/tests/test-iis2bleed-exposure.ps1
+pwsh -NoProfile -File tools/tests/test-iis2bleed-exposure.ps1
+```
+
+Run the scanner and Suricata checks locally:
 ```sh
 python3 -I -m unittest discover -s tools/tests -v
 sudo suricata -T -c /etc/suricata/suricata.yaml -S detections/waf-ids/suricata-nemesiis.rules

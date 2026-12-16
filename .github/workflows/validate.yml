@@ -104,6 +104,28 @@ jobs:
           sys.exit(0)
           PY
 
+  iis2bleed-powershell:
+    name: IIS2Bleed regression tests (Windows PowerShell 5.1)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Run offline exposure tests
+        shell: powershell
+        run: ./tools/tests/test-iis2bleed-exposure.ps1
+
+  iis2bleed-pwsh:
+    name: IIS2Bleed regression tests (PowerShell 7)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Run offline exposure tests
+        shell: pwsh
+        run: ./tools/tests/test-iis2bleed-exposure.ps1
+
   powershell:
     name: PowerShell lint (parse + PSScriptAnalyzer)
     runs-on: windows-latest
