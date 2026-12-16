@@ -11,7 +11,7 @@
 
       1. HTTP/2 / HTTP/3 enablement (HKLM\SYSTEM\CurrentControlSet\Services\HTTP\Parameters).
       2. An 8.3 short name on web.config (via the file's ShortName), which the leak reads.
-      3. An explicit <machineKey> in web.config (required for the ViewState RCE).
+      3. An explicit machineKey validationKey in the same web.config.
       4. runAllManagedModulesForAllRequests (if "true", the author's web.config read is blocked).
       5. Whether any of the fixing KBs are installed.
 
@@ -26,7 +26,8 @@
 
 .NOTES
     Read-only. Written and reviewed statically but NOT executed in CI (no Windows runner).
-    Dry-run on a non-production host first.
+    Checks local sections only. Inheritance, location overrides and effective IIS settings
+    require separate review. Dry-run on a non-production host first.
 #>
 
 [CmdletBinding()]
@@ -61,24 +62,62 @@ if (-not $SiteRoots) {
     if (-not $SiteRoots) { $SiteRoots = @("$env:SystemDrive\inetpub\wwwroot") }
 }
 $fso = New-Object -ComObject Scripting.FileSystemObject
-$shortName = $false; $machineKey = $false; $ramm = $false; $cfgCount = 0
+$cfgCount = 0
+$unknownCount = 0
+$matchesFound = @()
+$seen = @{}
 Write-Host "`n[2-4] web.config inspection:"
-foreach ($r in ($SiteRoots | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique)) {
-    Get-ChildItem -Path $r -Recurse -Filter web.config -File | ForEach-Object {
+foreach ($r in ($SiteRoots | Select-Object -Unique)) {
+    if (-not $r) { continue }
+    $scanErrors = @()
+    Get-ChildItem -LiteralPath $r -Recurse -Filter web.config -File -ErrorVariable scanErrors | ForEach-Object {
+        $path = $_.FullName
+        if ($seen.ContainsKey($path)) { return }
+        $seen[$path] = $true
         $cfgCount++
-        $sn = $null
-        try { $sn = $fso.GetFile($_.FullName).ShortName } catch { $sn = $null }
-        if ($sn -and $sn -match '~\d') { $shortName = $true; Write-Host "    8.3 short name '$sn' on $($_.FullName)" -ForegroundColor Yellow }
-        $txt = Get-Content -Raw -LiteralPath $_.FullName
-        if ($txt -match '(?is)<machineKey\b') {
-            $machineKey = $true
-            $explicit = ($txt -notmatch '(?i)AutoGenerate')
-            Write-Host "    <machineKey> present$(if ($explicit) { ' (explicit key - RCE-relevant)' } else { ' (autogenerate)' }): $($_.FullName)" -ForegroundColor Yellow
+        try {
+            $sn = $fso.GetFile($path).ShortName
+            if (-not $sn) { throw 'Short name unavailable' }
+            $shortName = $sn -match '~\d'
+
+            # Inspect local settings only. Never print key material or XML parse errors.
+            $doc = New-Object System.Xml.XmlDocument
+            $doc.XmlResolver = $null
+            $stream = [IO.File]::OpenRead($path)
+            try {
+                # XmlReader prohibits DTDs by default.
+                $reader = [System.Xml.XmlReader]::Create($stream)
+                try { $doc.Load($reader) } finally { $reader.Dispose() }
+            } finally { $stream.Dispose() }
+            if ($doc.DocumentElement.Name -ne 'configuration') { throw 'Unexpected root' }
+            $key = $doc.SelectSingleNode('/configuration/system.web/machineKey')
+            $explicit = $false
+            if ($null -ne $key) {
+                if ($key.HasAttribute('configSource') -or $key.HasAttribute('configProtectionProvider')) {
+                    throw 'Key stored externally or encrypted'
+                }
+                $validation = $key.GetAttribute('validationKey').Trim()
+                $explicit = $validation.Length -gt 0 -and $validation -notmatch '^AutoGenerate\b'
+            }
+            $modules = $doc.SelectSingleNode('/configuration/system.webServer/modules')
+            if ($modules -and ($modules.HasAttribute('configSource') -or $modules.HasAttribute('configProtectionProvider'))) { throw 'External modules' }
+            $ramm = $modules -and $modules.GetAttribute('runAllManagedModulesForAllRequests').Trim() -in 'true','1'
+            Write-Host "    ${path} | 8.3 short name=$shortName | explicit validationKey=$explicit | runAllManagedModulesForAllRequests=$ramm"
+            if ($shortName -and $explicit -and -not $ramm) { $matchesFound += $path }
+        } catch {
+            $unknownCount++
+            Write-Host "    Inconclusive (could not inspect local settings or short name): $path" -ForegroundColor Yellow
         }
-        if ($txt -match '(?i)runAllManagedModulesForAllRequests\s*=\s*"true"') { $ramm = $true }
+    }
+    if ($scanErrors) {
+        $unknownCount++
+        Write-Host "    Incomplete directory scan: $r" -ForegroundColor Yellow
     }
 }
-Write-Host "    web.config files examined: $cfgCount; runAllManagedModulesForAllRequests=true seen: $ramm"
+Write-Host "    web.config files examined: $cfgCount"
+if ($unknownCount -or -not $cfgCount) {
+    Write-Host "    Inspection incomplete. Unchecked configurations remain unknown." -ForegroundColor Yellow
+}
 
 # --- 5. Fixing KBs ----------------------------------------------------------------------
 $kbs = 'KB5134635','KB5134633','KB5133464','KB5134640','KB5135566','KB5135659','KB5135564','KB5134642'
@@ -90,16 +129,19 @@ else { Write-Host "    (none of the listed KBs found via Get-HotFix - NOT conclu
 # --- Verdict ----------------------------------------------------------------------------
 Write-Host "`n==================== EXPOSURE ====================" -ForegroundColor Cyan
 if (-not $h2or3) {
-    Write-Host "HTTP/2 and HTTP/3 appear DISABLED - the over-read path is not reachable." -ForegroundColor Green
+    Write-Host "HTTP/2 and HTTP/3 appear DISABLED - verify effective protocol settings." -ForegroundColor Green
 } else {
-    Write-Host "HTTP/2 or HTTP/3 is ENABLED -> the info-disclosure over-read is reachable (unauth)." -ForegroundColor Red
-    if ($shortName -and $machineKey -and -not $ramm) {
-        Write-Host "AND web.config has an 8.3 short name AND an explicit <machineKey> AND runAllManagedModules is not true" -ForegroundColor Red
-        Write-Host " -> the machineKey -> ViewState RCE chain's preconditions are ALL met. Patch now; rotate the machineKey." -ForegroundColor Red
+    Write-Host "HTTP/2 or HTTP/3 appears enabled. Verify patch status and protocol availability." -ForegroundColor Yellow
+    if ($matchesFound.Count) {
+        Write-Host "Potential RCE-chain exposure based on local settings in:" -ForegroundColor Red
+        foreach ($path in $matchesFound) { Write-Host "    $path" -ForegroundColor Red }
+        Write-Host "Verify patch status and effective IIS settings. Rotate exposed keys." -ForegroundColor Red
+    } elseif ($unknownCount -or -not $cfgCount) {
+        Write-Host "RCE-chain assessment inconclusive. No confirmed local match." -ForegroundColor Yellow
     } else {
-        Write-Host "RCE-chain preconditions NOT all met here (need 8.3 short name + explicit machineKey + runAllManagedModules!=true)," -ForegroundColor Yellow
-        Write-Host "but the information-disclosure leak alone is still serious. Patch; if you can't, disable HTTP/2+HTTP/3." -ForegroundColor Yellow
+        Write-Host "No single inspected web.config met all local RCE-chain conditions." -ForegroundColor Yellow
     }
+    Write-Host "Information disclosure may still be possible on unpatched hosts." -ForegroundColor Yellow
 }
 Write-Host "`nMitigations: see detections/CVE-2026-145705-IOCs.md. Patch is authoritative - MSRC:"
 Write-Host "https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705"
